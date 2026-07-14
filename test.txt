@@ -1,0 +1,2 @@
+https://ekn-poc.us.auth0.com/authorize?client_id=u6yocqWsN2lROqFp8aAPTNZBK1VsND4Q&scope=openid%20profile%20email%20offline_access&response_type=code
+&redirect_uri=https%3A%2F%2Flocalhost%3A8888%2Fcallback&audience=https%3A%2F%2Fekn-poc.us.auth0.com%2Fapi%2Fv2%2F&nonce=cZOqmOWFUb63z1SmLSjmJfgpRewDLFwQmCdCMknqpqo&state=eyJyZXR1cm5UbyI6Imh0dHBzOi8vbG9jYWxob3N0Ojg4ODgifQ&code_challenge_method=S256&code_challenge=EYbjIAMAyStYMZgpUgsVCGZRvdtQfMm_jgUtWCLNq7s
