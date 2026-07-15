@@ -143,6 +143,7 @@ app.get('/login-as', (req, res) => {
         login_as: loginAs,
         prompt: 'none',
         scope: 'openid profile email', // omit offline_access — avoids consent_required with prompt=none
+        ...(process.env.AUTH0_CONNECTION && { connection: process.env.AUTH0_CONNECTION }),
       },
     });
   }
@@ -188,6 +189,7 @@ app.get('/callback-login-as', (req, res) => {
       login_as: loginAs,
       prompt: 'none',
       scope: 'openid profile email', // omit offline_access — avoids consent_required with prompt=none
+      ...(process.env.AUTH0_CONNECTION && { connection: process.env.AUTH0_CONNECTION }),
     },
   });
 });
