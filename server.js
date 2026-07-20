@@ -1,5 +1,9 @@
 // server.js
 require('dotenv').config();
+if (process.env.TAC_INSECURE_TLS === 'true') {
+  process.env.NODE_TLS_REJECT_UNAUTHORIZED = '0';
+  console.warn('[dev] TLS certificate verification disabled — do not use in production (TAC_INSECURE_TLS=true)');
+}
 const express = require('express');
 const https = require('https');
 const fs = require('fs');
@@ -8,6 +12,7 @@ const session = require('express-session');
 const geoip = require('geoip-lite');
 
 const app = express();
+const host = process.env.HOST || 'app.local';
 const port = process.env.PORT || 8080;
 
 // Escape HTML special characters in any value before interpolating into HTML.
@@ -20,7 +25,7 @@ const config = {
   authRequired: false, // Don't protect all routes by default
   auth0Logout: true,   // Enable Auth0 logout
   secret: process.env.APP_SECRET,
-  baseURL: `https://app.local:${port}`,
+  baseURL: `https://${host}:${port}`,
   clientID: process.env.AUTH0_CLIENT_ID,
   issuerBaseURL: process.env.AUTH0_ISSUER_BASE_URL,
   clientSecret: process.env.AUTH0_CLIENT_SECRET,
@@ -52,8 +57,8 @@ app.use(session({
 app.use(auth(config));
 
 // --- "Login As" (support impersonation) support ---
-// OTA sends a support agent here via /login-as?login_as=<opaque handle>. A
-// post-login Action in this tenant redeems that handle against OTA and stamps
+// TAC sends a support agent here via /login-as?login_as=<opaque handle>. A
+// post-login Action in this tenant redeems that handle against TAC and stamps
 // the namespaced claims below onto the tokens. This app then treats the
 // impersonated user as the effective principal, blocks writes, and audits the
 // real actor.
@@ -64,21 +69,37 @@ app.use(auth(config));
 // therefore also be enforced by the downstream resource API, which can read
 // the same claims off the access token (see the TODOs in /api/contacts and
 // /api/job).
-const OTA_NS = 'https://ota.over.vu/';
+const TAC_NS = 'https://tac.over.vu/';
 
 function getImpersonation(req) {
+  // Session-based impersonation (TAC server-to-server redemption) takes priority.
+  const tacSession = req.session?.tac;
+  if (tacSession?.impersonatedUserId) {
+    const expired = typeof tacSession.exp === 'number' && Date.now() / 1000 > tacSession.exp;
+    return {
+      isImpersonating: !expired,
+      effectiveUserId: expired ? null : tacSession.impersonatedUserId,
+      actorId: tacSession.actorId,
+      impersonatedUserId: tacSession.impersonatedUserId,
+      exp: tacSession.exp,
+      expired,
+      source: 'tac_session',
+    };
+  }
+  // Fall back to OIDC token claims for existing token-based impersonation sessions.
   const u = (req.oidc && req.oidc.user) || {};
-  const impersonatedUserId = u[`${OTA_NS}impersonated_user_id`] || null;
-  const exp = u[`${OTA_NS}impersonation_exp`] ?? null;
+  const impersonatedUserId = u[`${TAC_NS}impersonated_user_id`] || null;
+  const exp = u[`${TAC_NS}impersonation_exp`] ?? null;
   const expired = typeof exp === 'number' && Date.now() / 1000 > exp;
   const isImpersonating = Boolean(impersonatedUserId) && !expired;
   return {
     isImpersonating,
     effectiveUserId: isImpersonating ? impersonatedUserId : u.sub,
-    actorId: u[`${OTA_NS}impersonator_id`] || u.sub,
+    actorId: u[`${TAC_NS}impersonator_id`] || u.sub,
     impersonatedUserId,
     exp,
     expired: Boolean(impersonatedUserId) && expired,
+    source: 'oidc_token',
   };
 }
 
@@ -125,73 +146,68 @@ app.use((req, res, next) => {
 // --- Routes ---
 
 /**
- * "Login As" entry point. OTA redirects here with ?login_as=<handle>; we
- * forward that handle to Auth0 /authorize as a custom authorization param so
- * the post-login Action can read it from event.request.query.login_as and
- * redeem it against OTA. Falls back to a normal login if the handle is absent.
+ * "Login As" entry point — TAC redirects here with ?login_as=<handle>.
+ * The handle is redeemed server-to-server against TAC's API; no Auth0 login
+ * UI is ever shown. On success the impersonation state is stored in the
+ * express-session and the browser is redirected to /profile directly.
  */
-app.get('/login-as', (req, res) => {
-  const loginAs = typeof req.query.login_as === 'string' ? req.query.login_as.trim() : undefined;
-  console.log(`[login-as] handle=${loginAs ?? '(missing)'} authenticated=${req.oidc.isAuthenticated()}`);
-  if (!loginAs) return res.oidc.login({ returnTo: '/' });
+app.get('/login-as', async (req, res) => {
+  const handle = typeof req.query.login_as === 'string' ? req.query.login_as.trim() : undefined;
+  console.log(`[login-as] handle=${handle ? '(present)' : '(missing)'}`);
+  if (!handle) return res.redirect('/');
 
-  if (req.oidc.isAuthenticated()) {
-    console.log(`[login-as] agent already authenticated — silent re-auth with prompt=none`);
-    return res.oidc.login({
-      returnTo: '/',
-      authorizationParams: {
-        login_as: loginAs,
-        prompt: 'none',
-        scope: 'openid profile email', // omit offline_access — avoids consent_required with prompt=none
-        ...(process.env.AUTH0_CONNECTION && { connection: process.env.AUTH0_CONNECTION }),
-      },
-    });
+  if (!process.env.TAC_REDEEM_URL || !process.env.TAC_IMPERSONATION_SECRET) {
+    console.error('[login-as] TAC_REDEEM_URL or TAC_IMPERSONATION_SECRET not configured');
+    return res.status(500).send('Impersonation not configured on this server.');
   }
 
-  console.log(`[login-as] agent not authenticated — storing handle in session, redirecting to login`);
-  req.session.pendingLoginAs = loginAs;
+  let claims;
+  try {
+    const redeemRes = await fetch(process.env.TAC_REDEEM_URL, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Authorization': `Bearer ${process.env.TAC_IMPERSONATION_SECRET}`,
+      },
+      body: JSON.stringify({ handle }),
+    });
+    if (!redeemRes.ok) {
+      const body = await redeemRes.json().catch(() => ({}));
+      console.error(`[login-as] TAC redeem failed: status=${redeemRes.status} error=${body.error ?? 'unknown'}`);
+      return res.status(403).send('Invalid or expired impersonation handle.');
+    }
+    claims = await redeemRes.json();
+  } catch (err) {
+    console.error('[login-as] TAC redeem network error:', err);
+    return res.status(502).send('Could not reach impersonation service.');
+  }
+
+  if (typeof claims.exp === 'number' && Date.now() / 1000 > claims.exp) {
+    console.warn(`[login-as] handle already expired at ${claims.exp}`);
+    return res.status(403).send('Impersonation handle has expired.');
+  }
+
+  req.session.tac = {
+    impersonatedUserId: claims.sub,
+    actorId: claims.act,
+    tenantId: claims.tenantId,
+    exp: claims.exp,
+  };
+
   req.session.save(err => {
     if (err) {
       console.error('[login-as] session save error:', err);
       return res.status(500).send('Session error — please try again.');
     }
-    console.log('[login-as] session saved, pendingLoginAs stored');
-    res.oidc.login({
-      returnTo: `/callback-login-as`,
-      authorizationParams: { login_as: loginAs },
-    });
+    console.log(`[login-as] impersonation session created: actor=${claims.act} target=${claims.sub}`);
+    res.redirect('/profile');
   });
 });
 
-// After a fresh login initiated by /login-as, re-trigger Auth0 silently so
-// the Post-Login Action sees login_as now that a session exists.
-app.get('/callback-login-as', (req, res) => {
-  console.log(`[callback-login-as] hit — authenticated=${req.oidc.isAuthenticated()} sub=${req.oidc.user?.sub ?? 'n/a'}`);
-  console.log(`[callback-login-as] session keys=${Object.keys(req.session ?? {}).join(',')}`);
-  const loginAs = req.session?.pendingLoginAs;
-  console.log(`[callback-login-as] pendingLoginAs=${loginAs ?? '(none)'}`);
-
-  if (!req.oidc.isAuthenticated()) {
-    console.warn('[callback-login-as] not authenticated — auth0 callback may have failed, redirecting to login');
-    return res.redirect('/login');
-  }
-
-  if (!loginAs) {
-    console.warn('[callback-login-as] no pendingLoginAs in session — session may not have persisted, redirecting home');
-    return res.redirect('/');
-  }
-
-  delete req.session.pendingLoginAs;
-  console.log(`[callback-login-as] authenticated as ${req.oidc.user.sub}, silent re-auth with handle=${loginAs}`);
-  return res.oidc.login({
-    returnTo: '/',
-    authorizationParams: {
-      login_as: loginAs,
-      prompt: 'none',
-      scope: 'openid profile email', // omit offline_access — avoids consent_required with prompt=none
-      ...(process.env.AUTH0_CONNECTION && { connection: process.env.AUTH0_CONNECTION }),
-    },
-  });
+// End an TAC impersonation session without touching the OIDC session.
+app.get('/logout-impersonation', (req, res) => {
+  delete req.session.tac;
+  req.session.save(() => res.redirect('/'));
 });
 
 /**
@@ -203,10 +219,11 @@ app.get('/callback-login-as', (req, res) => {
 app.get('/', (req, res) => {
   const isAuthenticated = req.oidc.isAuthenticated();
   const imp = getImpersonation(req);
-  let userName = isAuthenticated ? req.oidc.user.name : 'Guest';
-  let accessToken = isAuthenticated ? req.oidc.accessToken : 'N/A';
+  const hasSession = isAuthenticated || imp.isImpersonating;
+  let userName = isAuthenticated ? req.oidc.user.name : (imp.isImpersonating ? imp.actorId : 'Guest');
+  let accessToken = isAuthenticated ? req.oidc.accessToken : null;
 
-  console.log(`[/] authenticated=${isAuthenticated} sub=${req.oidc.user?.sub ?? 'n/a'} isImpersonating=${imp.isImpersonating} effectiveUserId=${imp.effectiveUserId ?? 'n/a'} actorId=${imp.actorId ?? 'n/a'}`);
+  console.log(`[/] authenticated=${isAuthenticated} tacSession=${Boolean(req.session?.tac)} isImpersonating=${imp.isImpersonating} effectiveUserId=${imp.effectiveUserId ?? 'n/a'} actorId=${imp.actorId ?? 'n/a'}`);
 
   // --- Get GeoLocation -- //
   const geo = geoip.lookup(req.ip);
@@ -221,15 +238,16 @@ app.get('/', (req, res) => {
         ${impersonationBanner(imp)}
         <h1>Auth0 Node.js Example</h1>
         <p>Welcome, <strong>${esc(userName)}</strong>!</p>
-        <p>Current Status: <strong>${isAuthenticated ? 'Logged In' : 'Logged Out'}</strong></p>
+        <p>Current Status: <strong>${isAuthenticated ? 'Logged In' : (imp.isImpersonating ? 'Impersonation Session' : 'Logged Out')}</strong></p>
         <hr>
         <ul>
-          ${!isAuthenticated ? '<li><a href="/login" style="font-size: 1.2em;">Log In</a></li>' : ''}
-          ${isAuthenticated ? '<li><a href="/profile" style="font-size: 1.2em;">View Profile</a></li>' : ''}
+          ${!hasSession ? '<li><a href="/login" style="font-size: 1.2em;">Log In</a></li>' : ''}
+          ${hasSession ? '<li><a href="/profile" style="font-size: 1.2em;">View Profile</a></li>' : ''}
           ${isAuthenticated ? '<li><a href="/api/jobs" style="font-size: 1.2em;">View Jobs</a></li>' : ''}
           ${isAuthenticated ? '<li><a href="/api/contacts" style="font-size: 1.2em;">View Contacts</a></li>' : ''}
-          ${isAuthenticated ? '<li><a href="/malware" style="font-size: 1.2em;">Malware Data</a></li>' : ''}
-          ${isAuthenticated ? '<li><a href="/debug-json" style="font-size: 1.2em;">Debug JSON</a></li>' : ''}
+          ${hasSession ? '<li><a href="/malware" style="font-size: 1.2em;">Malware Data</a></li>' : ''}
+          ${hasSession ? '<li><a href="/debug-json" style="font-size: 1.2em;">Debug JSON</a></li>' : ''}
+          ${imp.isImpersonating ? '<li><a href="/logout-impersonation" style="font-size: 1.2em;">End Impersonation</a></li>' : ''}
           ${isAuthenticated ? '<li><a href="/logout" style="font-size: 1.2em;">Log Out</a></li>' : ''}
 
         <div style="margin-top: 20px;">
@@ -241,24 +259,28 @@ app.get('/', (req, res) => {
   `);
 });
 
-/**
- * A protected route.
- * The `requiresAuth()` middleware will automatically redirect
- * unauthenticated users to the /login route.
- */
-app.get('/profile', requiresAuth(), async (req, res) => {
-  const { name } = req.oidc.user;
+// Profile works for both OIDC-authenticated users and TAC impersonation sessions
+// (which have no OIDC user). requiresAuth() is intentionally not used here.
+app.get('/profile', async (req, res) => {
   const imp = getImpersonation(req);
-  // Show the impersonated user's profile when acting as them; otherwise the
-  // authenticated user's own. The token `sub` stays the authenticated user.
-  const sub = imp.effectiveUserId;
-  const oidcEmail = imp.isImpersonating
-    ? null // OIDC claims describe the authenticated agent, not the target
-    : req.oidc.user.email
-      ?? req.oidc.user.preferred_username
-      ?? req.oidc.user.upn
-      ?? req.oidc.user.unique_name
+  const isAuthenticated = req.oidc.isAuthenticated();
+
+  if (!imp.isImpersonating && !isAuthenticated) {
+    return res.redirect('/');
+  }
+
+  const oidcUser = req.oidc?.user ?? null;
+  const name = oidcUser?.name ?? imp.actorId ?? 'Unknown';
+  const sub = imp.effectiveUserId ?? oidcUser?.sub;
+
+  const oidcEmail = (imp.source === 'tac_session' || imp.isImpersonating)
+    ? null
+    : oidcUser?.email
+      ?? oidcUser?.preferred_username
+      ?? oidcUser?.upn
+      ?? oidcUser?.unique_name
       ?? null;
+
   let appMetadata = null;
   let userMetadata = null;
   let emailFromMgmt = null;
@@ -287,11 +309,20 @@ app.get('/profile', requiresAuth(), async (req, res) => {
     console.error('Failed to fetch user metadata:', err);
   }
 
-  const impClaims = {
-    impersonated_user_id: req.oidc.user[`${OTA_NS}impersonated_user_id`] ?? null,
-    impersonator_id:      req.oidc.user[`${OTA_NS}impersonator_id`]      ?? null,
-    impersonation_exp:    req.oidc.user[`${OTA_NS}impersonation_exp`]    ?? null,
-  };
+  // For TAC sessions, impersonation claims come from the session rather than the OIDC token.
+  const impClaims = imp.source === 'tac_session'
+    ? {
+        impersonated_user_id: imp.impersonatedUserId,
+        impersonator_id:      imp.actorId,
+        impersonation_exp:    imp.exp,
+        source:               'tac_session',
+      }
+    : {
+        impersonated_user_id: oidcUser?.[`${TAC_NS}impersonated_user_id`] ?? null,
+        impersonator_id:      oidcUser?.[`${TAC_NS}impersonator_id`]      ?? null,
+        impersonation_exp:    oidcUser?.[`${TAC_NS}impersonation_exp`]    ?? null,
+        source:               'oidc_token',
+      };
 
   res.send(`
     <html>
@@ -305,14 +336,14 @@ app.get('/profile', requiresAuth(), async (req, res) => {
         <h3>Impersonation Claims:</h3>
         <pre>${esc(JSON.stringify(impClaims, null, 2))}</pre>
         <h3>OIDC Claims:</h3>
-        <pre>${esc(JSON.stringify(req.oidc.user, null, 2))}</pre>
+        <pre>${esc(JSON.stringify(oidcUser, null, 2))}</pre>
         ${metadataError ? `<p style="color:red"><strong>Metadata fetch error:</strong> ${esc(metadataError)}</p>` : ''}
         <h3>app_metadata:</h3>
         <pre>${esc(JSON.stringify(appMetadata, null, 2))}</pre>
         <h3>user_metadata:</h3>
         <pre>${esc(JSON.stringify(userMetadata, null, 2))}</pre>
         <h3>Entra Groups:</h3>
-        <pre>${esc(JSON.stringify(req.oidc.user['https://ekn-poc/groups'] ?? null, null, 2))}</pre>
+        <pre>${esc(JSON.stringify(oidcUser?.['https://ekn-poc/groups'] ?? null, null, 2))}</pre>
         <h3>Management API User (raw):</h3>
         <pre>${esc(JSON.stringify(mgmtUser, null, 2))}</pre>
       </body>
@@ -327,7 +358,7 @@ app.get('/api/contacts', requiresAuth(), async (req, res) => {
 
     // TODO(impersonation): this only forwards the agent's access token. When
     // impersonating, the token still carries the agent's `sub`; the
-    // impersonation claims (https://ota.over.vu/impersonated_user_id, etc.)
+    // impersonation claims (https://tac.over.vu/impersonated_user_id, etc.)
     // are also on the access token, so api-dev-manager must read them and
     // scope the response to the impersonated user while logging the real
     // actor. Data-scoping cannot be enforced here in the BFF.

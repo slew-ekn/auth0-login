@@ -1,6 +1,6 @@
 # "Login As" integration blueprint
 
-This is the **reference blueprint** for making any application support OTA's
+This is the **reference blueprint** for making any application support TAC's
 *Login As* (support-agent impersonation) feature. `auth0-login` (this repo) is
 the canonical implementation; other apps follow the same contract, adapted to
 their own stack.
@@ -10,7 +10,7 @@ will configure are:
 
 1. A **`/login-as` URL** in the application (this repo).
 2. **Two secrets on an Auth0 post-login Action** in the customer's tenant —
-   `OTA_IMPERSONATION_SECRET` and `OTA_REDEEM_URL`.
+   `TAC_IMPERSONATION_SECRET` and `TAC_REDEEM_URL`.
 
 > **Where the pieces live — read this first.** The two secrets are **Auth0
 > Action secrets**, configured on the Action inside the customer's Auth0
@@ -23,13 +23,13 @@ will configure are:
 ## 1. How the flow works
 
 ```
-Support agent (in OTA)                Auth0 (customer tenant)            This app
+Support agent (in TAC)                Auth0 (customer tenant)            This app
 ──────────────────────                ───────────────────────           ────────
 1. Clicks "Login as" on a user
-2. OTA emails a one-time code to
+2. TAC emails a one-time code to
    the target user (consent)
 3. Agent enters the relayed code
-4. OTA issues an OPAQUE, single-use,
+4. TAC issues an OPAQUE, single-use,
    2-minute handle and redirects the
    browser to:
         https://<app>/login-as?login_as=<handle>  ─────────────────────▶ 5. /login-as forwards
@@ -39,9 +39,9 @@ Support agent (in OTA)                Auth0 (customer tenant)            This ap
                                           post-login Action sees
                                           event.request.query.login_as
                                        7. Action POSTs the handle to
-                                          OTA's redeem endpoint with the
+                                          TAC's redeem endpoint with the
                                           shared secret (server-to-server)
-        OTA validates + burns handle ◀──┘
+        TAC validates + burns handle ◀──┘
         returns { sub, act, tenantId, exp }
                                        8. Action stamps namespaced claims
                                           onto the ID + access tokens
@@ -64,14 +64,14 @@ Key security properties:
 
 ## 2. The `/login-as` URL
 
-OTA stores, **per tenant**, an "app login URL" it redirects the agent to. For
+TAC stores, **per tenant**, an "app login URL" it redirects the agent to. For
 an app to participate, expose a route that forwards the `login_as` query
 parameter into the Auth0 `/authorize` request, then register that route's URL
-in OTA.
+in TAC.
 
 - **This app's URL:** `https://<app-base-url>/login-as`
   (local dev: `https://app.local:8080/login-as`).
-- **Register it in OTA:** tenant page → *Login As* card → **App login URL**.
+- **Register it in TAC:** tenant page → *Login As* card → **App login URL**.
 
 Why a dedicated route: Auth0 only runs the Action and exposes a query
 parameter to it if that parameter was on the `/authorize` request. A plain
@@ -109,11 +109,11 @@ application in that tenant — they belong to the tenant, not the app.
 
 | Secret | What it is | Where it comes from |
 | --- | --- | --- |
-| `OTA_IMPERSONATION_SECRET` | Per-tenant shared secret the Action presents to authenticate its server-to-server redeem call to OTA. | Generated in OTA: tenant page → *Login As* card → **Generate signing secret**. Shown **once** — copy it immediately. Rotating it in OTA means updating this secret too. |
-| `OTA_REDEEM_URL` | OTA's redeem endpoint the Action calls to exchange the handle for claims. | `https://<your-ota-host>/api/impersonation/redeem` |
+| `TAC_IMPERSONATION_SECRET` | Per-tenant shared secret the Action presents to authenticate its server-to-server redeem call to TAC. | Generated in TAC: tenant page → *Login As* card → **Generate signing secret**. Shown **once** — copy it immediately. Rotating it in TAC means updating this secret too. |
+| `TAC_REDEEM_URL` | TAC's redeem endpoint the Action calls to exchange the handle for claims. | `https://<your-tac-host>/api/impersonation/redeem` |
 
-The redeem call is `POST` with `Authorization: Bearer <OTA_IMPERSONATION_SECRET>`
-and body `{ "handle": "<login_as value>" }`. OTA validates the handle
+The redeem call is `POST` with `Authorization: Bearer <TAC_IMPERSONATION_SECRET>`
+and body `{ "handle": "<login_as value>" }`. TAC validates the handle
 (single-use, unexpired) and the secret, then returns:
 
 ```json
@@ -125,10 +125,10 @@ proceeds as normal, with **no** impersonation claims stamped (fail-closed).
 
 ### The Action
 
-The authoritative Action source lives in the OTA repo at
+The authoritative Action source lives in the TAC repo at
 `tenant-admin-login/docs/impersonation-action.md`. Paste it into the tenant,
 add the two secrets above, deploy, and bind it to the **post-login** trigger
-(OTA's Triggers/Actions tab can do the binding). It reads the handle, redeems
+(TAC's Triggers/Actions tab can do the binding). It reads the handle, redeems
 it, and — on success — stamps the claims below.
 
 ---
@@ -136,13 +136,13 @@ it, and — on success — stamps the claims below.
 ## 4. The impersonation claims
 
 On success the Action stamps three **namespaced** claims onto both the ID
-token and the access token. Namespace: `https://ota.over.vu/`.
+token and the access token. Namespace: `https://tac.over.vu/`.
 
 | Claim | Meaning |
 | --- | --- |
-| `https://ota.over.vu/impersonated_user_id` | The end-user the agent is acting as (the *effective* principal). |
-| `https://ota.over.vu/impersonator_id` | The real support agent — log this as the actor for everything. |
-| `https://ota.over.vu/impersonation_exp` | Unix seconds when the impersonation grant expires. |
+| `https://tac.over.vu/impersonated_user_id` | The end-user the agent is acting as (the *effective* principal). |
+| `https://tac.over.vu/impersonator_id` | The real support agent — log this as the actor for everything. |
+| `https://tac.over.vu/impersonation_exp` | Unix seconds when the impersonation grant expires. |
 
 These arrive on `req.oidc.user` (ID token) exactly like any other custom claim,
 and on the access token your app forwards to downstream APIs.
@@ -158,18 +158,18 @@ also has to honor the claims. The reference implementation is in
 ### 5.1 Read the claims and compute the effective principal
 
 ```js
-const OTA_NS = 'https://ota.over.vu/';
+const TAC_NS = 'https://tac.over.vu/';
 
 function getImpersonation(req) {
   const u = (req.oidc && req.oidc.user) || {};
-  const impersonatedUserId = u[`${OTA_NS}impersonated_user_id`] || null;
-  const exp = u[`${OTA_NS}impersonation_exp`] ?? null;
+  const impersonatedUserId = u[`${TAC_NS}impersonated_user_id`] || null;
+  const exp = u[`${TAC_NS}impersonation_exp`] ?? null;
   const expired = typeof exp === 'number' && Date.now() / 1000 > exp;
   const isImpersonating = Boolean(impersonatedUserId) && !expired;
   return {
     isImpersonating,
     effectiveUserId: isImpersonating ? impersonatedUserId : u.sub,
-    actorId: u[`${OTA_NS}impersonator_id`] || u.sub,
+    actorId: u[`${TAC_NS}impersonator_id`] || u.sub,
     exp,
     expired: Boolean(impersonatedUserId) && expired,
   };
@@ -227,7 +227,7 @@ subject. So the ID/access token `sub` stays whoever actually authenticated
 (the agent). Any app that forwards its access token to a downstream API
 (this app calls `api-dev-manager.eknengineering.com`) **cannot** scope that
 data to the impersonated user by itself. The downstream API must read
-`https://ota.over.vu/impersonated_user_id` off the validated access token,
+`https://tac.over.vu/impersonated_user_id` off the validated access token,
 serve that user's data, and audit `impersonator_id`. In `server.js`, see the
 `TODO(impersonation)` markers in `/api/contacts` and `/api/job` — that is the
 boundary where real data-scoping lives.
@@ -235,7 +235,7 @@ boundary where real data-scoping lives.
 ### 6.2 Who authenticates?
 
 A session only exists once someone completes an Auth0 login **in the customer
-tenant**. Support staff live in OTA's separate staff tenant, so this works as a
+tenant**. Support staff live in TAC's separate staff tenant, so this works as a
 **claim-based "act-as"** (the agent's own `sub` plus the impersonation claims),
 which requires the agent to be able to log into that tenant. There is no way
 for an Action to mint a session for a user who did not authenticate. Decide per
@@ -248,11 +248,11 @@ an SSO bridge, etc.) before enabling the feature.
 
 1. [ ] Add a `/login-as` route that forwards `login_as` to Auth0 `/authorize`
        (§2). Register `https://<app>/login-as` as the tenant's **App login URL**
-       in OTA.
-2. [ ] In OTA, generate the tenant's **signing secret** (shown once).
+       in TAC.
+2. [ ] In TAC, generate the tenant's **signing secret** (shown once).
 3. [ ] Paste the Action from `tenant-admin-login/docs/impersonation-action.md`
-       into the customer tenant; set `OTA_IMPERSONATION_SECRET` (step 2) and
-       `OTA_REDEEM_URL` (§3); deploy and **bind to post-login**.
+       into the customer tenant; set `TAC_IMPERSONATION_SECRET` (step 2) and
+       `TAC_REDEEM_URL` (§3); deploy and **bind to post-login**.
 4. [ ] Implement the application contract (§5): read claims, effective user,
        banner, block writes, audit, expiry.
 5. [ ] Make the **resource API** honor the claim and audit the actor (§6.1).
@@ -269,9 +269,9 @@ customer tenant. Verify in layers:
 
 - **`/login-as` forwarding:** hit `https://<app>/login-as?login_as=TEST123`
   and confirm the redirect to Auth0 `/authorize` includes `login_as=TEST123`.
-- **Redeem endpoint:** OTA's own tests cover handle validity (single-use,
+- **Redeem endpoint:** TAC's own tests cover handle validity (single-use,
   expiry, wrong secret). From the Action's perspective, a `POST` to
-  `OTA_REDEEM_URL` with the correct bearer + a fresh handle returns the claims;
+  `TAC_REDEEM_URL` with the correct bearer + a fresh handle returns the claims;
   a second call returns `410`.
 - **Claim handling:** once a real impersonated session lands, confirm the
   banner shows, `/profile` reflects the impersonated user, and any non-GET
@@ -283,7 +283,7 @@ customer tenant. Verify in layers:
 
 | Piece | Location |
 | --- | --- |
-| `OTA_NS` namespace constant | near the top of the impersonation block |
+| `TAC_NS` namespace constant | near the top of the impersonation block |
 | `getImpersonation(req)` / `impersonationBanner(imp)` | same block |
 | Audit middleware (real actor + effective user) | registered right after `auth(config)` |
 | Write-blocking middleware (403 on non-GET) | registered right after the audit middleware |
